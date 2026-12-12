@@ -1,36 +1,37 @@
 # mxapp-runtimes
 
-Runtime-component manifests and packages for [MxApp](https://github.com/NocnyRest/MxApp):
-PHP, Apache, Node.js, MariaDB, and phpMyAdmin, served to MxApp's own
-Runtime Manager per the hybrid delivery model described in MxApp's
-`docs/LICENSING_AND_DISTRIBUTION.md` §7, and the hosting design in
-`docs/superpowers/specs/2026-11-23-runtime-hosting-design.md`.
+Signed manifests and built packages for
+[MxApp](https://github.com/NocnyRest/MxApp)'s Runtime Manager: PHP,
+Apache, Node.js, MariaDB, and phpMyAdmin.
 
-This repository contains no MxApp application code. It holds only:
+This repository holds no MxApp application code. It holds:
 
-- signed manifests (one JSON asset per component, on one GitHub Release
-  per target platform, `manifests-stable-<os>-<arch>`), each describing
+- signed manifests, one JSON file per component, uploaded to a GitHub
+  Release per platform (`manifests-stable-<os>-<arch>`), each naming
   whichever version of that component is currently the one to install;
-- the actual runtime packages themselves, one GitHub Release per
-  published `(component, version, os, arch, repack-revision)` combination,
+- the packages themselves, one GitHub Release per
+  `(component, version, os, arch, repack-revision)` combination,
   immutable once published;
-- the CI workflow that builds, signs, and publishes new versions.
+- the GitHub Actions workflow that builds, signs, and publishes both.
+
+For why this repository exists and how it fits MxApp's own hybrid
+delivery model, see MxApp's `docs/LICENSING_AND_DISTRIBUTION.md` §7 and
+`docs/superpowers/specs/2026-11-23-runtime-hosting-design.md`.
 
 ## Manifest feed
 
-MxApp's own compiled-in default points at:
+MxApp's compiled-in default points here:
 
 ```
 https://github.com/NocnyRest/mxapp-runtimes/releases/download/manifests-stable-<os>-<arch>/<component>.json
 ```
 
-Each `.json` asset is a `SignedManifestEnvelope`. See MxApp's
-`src-tauri/src/runtimes/manifest.rs` for the exact schema and Ed25519
-verification this repository's CI must produce.
+Each `.json` file is a `SignedManifestEnvelope`, Ed25519-signed. The
+verification logic lives in MxApp's `src-tauri/src/runtimes/manifest.rs`.
 
 ## License
 
-This repository's own content (workflow scripts, documentation) is MIT;
-see `LICENSE`. Each distributed runtime component carries its own
-upstream license. See MxApp's `docs/LICENSING_AND_DISTRIBUTION.md` §5-6
-for the accounting this repository's CI must keep per release.
+This repository's own content (the workflow, the scripts, this file) is
+MIT; see `LICENSE`. Each distributed runtime component keeps its own
+upstream license. MxApp's `docs/LICENSING_AND_DISTRIBUTION.md` §5-6
+tracks that accounting per release.
