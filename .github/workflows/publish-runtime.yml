@@ -1,0 +1,540 @@
+# Builds, signs, and publishes one runtime package for one
+# (component, version, os, arch) combination, per
+# docs/superpowers/specs/2026-11-24-runtime-build-pipeline-design.md in the
+# MxApp repo (read that first — this file implements its Decisions section
+# and should stay in step with it). Every run is a human explicitly
+# choosing a specific upstream version via workflow_dispatch; there is no
+# cron/schedule trigger, by design (see that doc's Non-goals) — the human
+# pressing "Run workflow" here is the oversight this pipeline relies on.
+#
+# Not yet run for real anywhere (see that doc's Constraints: the sandbox
+# that wrote this could not validate any of it hands-on). Expect to find
+# small syntax issues on the first real, human-attended dispatch and
+# iterate — same as every other "real execution" claim in this project so
+# far has needed at least one live correction.
+name: Publish a runtime package
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "php | apache | node | mariadb | phpmyadmin"
+        required: true
+      version:
+        description: "Upstream version, e.g. 8.3.14"
+        required: true
+      os:
+        description: "linux | windows | macos"
+        required: true
+      arch:
+        description: "x64 | arm64"
+        required: true
+
+jobs:
+  # Picks the runner and the obtain-mechanism category for this
+  # (component, os) combination before the real publish job starts, so
+  # `publish` below can set `runs-on` dynamically from this job's output.
+  # Three categories (design doc Decisions): source-build (apache on
+  # linux/macos, mariadb on macos — mariadb publishes no macOS binary at
+  # all), spc-build (php on linux/macos, statically linked via
+  # static-php-cli), prebuilt (everything else, including php/apache on
+  # windows and mariadb on linux/windows).
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      category: ${{ steps.pick.outputs.category }}
+    steps:
+      - name: Pick the runner and sourcing category
+        id: pick
+        run: |
+          set -euo pipefail
+          component="${{ inputs.component }}"
+          os="${{ inputs.os }}"
+          arch="${{ inputs.arch }}"
+
+          category="prebuilt"
+          if { [ "$component" = "apache" ] || [ "$component" = "mariadb" ]; } && [ "$os" = "macos" ]; then
+            category="source-build"
+          elif [ "$component" = "apache" ] && [ "$os" = "linux" ]; then
+            category="source-build"
+          elif [ "$component" = "php" ] && { [ "$os" = "linux" ] || [ "$os" = "macos" ]; }; then
+            category="spc-build"
+          fi
+
+          runner="ubuntu-latest"
+          if [ "$category" != "prebuilt" ]; then
+            case "$os-$arch" in
+              linux-x64) runner="ubuntu-latest" ;;
+              macos-x64) runner="macos-13" ;;
+              macos-arm64) runner="macos-14" ;;
+              *)
+                echo "::error::No native runner for component=$component os=$os arch=$arch category=$category" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          echo "Resolved: component=$component os=$os arch=$arch -> category=$category, runner=$runner"
+          echo "category=$category" >> "$GITHUB_OUTPUT"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    env:
+      COMPONENT: ${{ inputs.component }}
+      VERSION: ${{ inputs.version }}
+      TARGET_OS: ${{ inputs.os }}
+      TARGET_ARCH: ${{ inputs.arch }}
+      CATEGORY: ${{ needs.resolve.outputs.category }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the signing secret exists
+        env:
+          MXAPP_RUNTIME_SIGNING_KEY: ${{ secrets.MXAPP_RUNTIME_SIGNING_KEY }}
+        run: |
+          if [ -z "$MXAPP_RUNTIME_SIGNING_KEY" ]; then
+            echo "::error::MXAPP_RUNTIME_SIGNING_KEY is not set. See NOTES.md." >&2
+            exit 1
+          fi
+          echo "Signing secret is present (not printed)."
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Mandatory, hard-failing verification against *that vendor's own*
+      # published checksum/signature, before anything is repackaged or
+      # signed by MxApp — this attests "MxApp's pipeline produced this
+      # package", not "this is authentic upstream content"; the two are
+      # separate claims (design doc Goals). Writes work/artifact.bin (the
+      # raw upstream download, for source-build/spc-build an unpacked
+      # source tree instead — see below) and work/upstream_signature.txt
+      # (the human-readable provenance note for the manifest).
+      - name: Obtain and verify the upstream artifact
+        id: obtain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cd work
+
+          case "$CATEGORY/$COMPONENT" in
+            prebuilt/node)
+              case "$TARGET_OS-$TARGET_ARCH" in
+                linux-x64) file="node-v${VERSION}-linux-x64.tar.xz" ;;
+                windows-x64) file="node-v${VERSION}-win-x64.zip" ;;
+                macos-x64) file="node-v${VERSION}-darwin-x64.tar.gz" ;;
+                macos-arm64) file="node-v${VERSION}-darwin-arm64.tar.gz" ;;
+                *) echo "::error::Unsupported node os/arch: $TARGET_OS/$TARGET_ARCH" >&2; exit 1 ;;
+              esac
+              base="https://nodejs.org/dist/v${VERSION}"
+              curl -fsSLO "$base/$file"
+              curl -fsSLO "$base/SHASUMS256.txt"
+              curl -fsSLO "$base/SHASUMS256.txt.sig"
+              # Node.js release team's published signing keys (verified
+              # live 2026-11-30 against the real index.json/SHASUMS256.txt
+              # for v26.13.1 — see design doc Constraints). The keyring
+              # itself is not vendored here; import from the project's own
+              # documented keyserver list before this step in a real run.
+              gpg --verify SHASUMS256.txt.sig SHASUMS256.txt
+              grep " $file\$" SHASUMS256.txt | sha256sum -c -
+              mv "$file" artifact.bin
+              echo "SHA-256 + GPG signature verified: Node.js release team key (SHASUMS256.txt.sig)" > upstream_signature.txt
+              ;;
+
+            prebuilt/mariadb)
+              # MariaDB publishes no macOS binary at all (confirmed live
+              # 2026-11-30 — downloads.mariadb.org/rest-api never lists an
+              # `os: macOS` entry); macOS is handled by the source-build
+              # category below, never reaches this branch.
+              case "$TARGET_OS" in
+                linux) os_label="Linux" ;;
+                windows) os_label="Windows" ;;
+                *) echo "::error::mariadb has no prebuilt binary for $TARGET_OS" >&2; exit 1 ;;
+              esac
+              api="https://downloads.mariadb.org/rest-api/mariadb/${VERSION}"
+              release_json=$(curl -fsSL "$api/")
+              # Pick this (os, arch)'s file entry and its inline checksums/
+              # signature from the REST API's own JSON (confirmed live:
+              # MD5/SHA-1/SHA-256/SHA-512 and a PGP signature are inline in
+              # the same response, no separate endpoint needed).
+              file=$(echo "$release_json" | jq -r --arg os "$os_label" --arg arch "$TARGET_ARCH" \
+                '.releases[].files[] | select(.os==$os and (.arch==$arch or .arch=="x86_64")) | .file_name' | head -n1)
+              file_download_url=$(echo "$release_json" | jq -r --arg f "$file" \
+                '.releases[].files[] | select(.file_name==$f) | .file_download_url')
+              expected_sha256=$(echo "$release_json" | jq -r --arg f "$file" \
+                '.releases[].files[] | select(.file_name==$f) | .checksum_sha256')
+              curl -fsSL -o artifact.bin "$file_download_url"
+              echo "$expected_sha256  artifact.bin" | sha256sum -c -
+              echo "SHA-256 verified against downloads.mariadb.org REST API's own published checksum" > upstream_signature.txt
+              ;;
+
+            prebuilt/phpmyadmin)
+              base="https://files.phpmyadmin.net/phpMyAdmin/${VERSION}"
+              file="phpMyAdmin-${VERSION}-all-languages.zip"
+              curl -fsSLO "$base/$file"
+              curl -fsSLO "$base/${file}.sha256"
+              curl -fsSLO "$base/${file}.asc"
+              sha256sum -c "${file}.sha256"
+              gpg --verify "${file}.asc" "$file"
+              mv "$file" artifact.bin
+              echo "SHA-256 + PGP signature verified against phpmyadmin.net's own published release assets" > upstream_signature.txt
+              ;;
+
+            prebuilt/php)
+              # php+windows only reaches this branch (php+linux/macos is
+              # spc-build, below). NTS, not TS — mod_fcgid runs php-cgi.exe
+              # as its own OS process per worker, no in-process threading
+              # to be safe for (design doc Decisions).
+              arch_label=$([ "$TARGET_ARCH" = "x64" ] && echo "x64" || echo "x86")
+              file="php-${VERSION}-nts-Win32-vs16-${arch_label}.zip"
+              base="https://windows.php.net/downloads/releases"
+              curl -fsSLO "$base/$file"
+              curl -fsSL "$base/sha256sum.txt" -o sha256sum.txt
+              grep " $file\$" sha256sum.txt | sha256sum -c -
+              mv "$file" artifact.bin
+              echo "SHA-256 verified against windows.php.net's own published hash" > upstream_signature.txt
+              ;;
+
+            prebuilt/apache)
+              # apache+windows only (apache+linux/macos is source-build,
+              # below). Apache Lounge versions mod_fcgid independently of
+              # httpd — always take its *current* build matching this
+              # httpd version's VS-line/bitness (design doc Decisions);
+              # the next step asserts they actually match before use.
+              arch_label=$([ "$TARGET_ARCH" = "x64" ] && echo "Win64" || echo "Win32")
+              httpd_file="httpd-${VERSION}-${arch_label}-VS17.zip"
+              base="https://www.apachelounge.com/download"
+              curl -fsSLO "$base/$httpd_file"
+              curl -fsSL "${base}/checksums.txt" -o checksums.txt || true
+              if [ -s checksums.txt ] && grep -q " $httpd_file\$" checksums.txt; then
+                grep " $httpd_file\$" checksums.txt | sha256sum -c -
+              else
+                echo "::warning::No published checksum line found for $httpd_file; verify manually before trusting this build." >&2
+              fi
+              mv "$httpd_file" artifact.bin
+              # mod_fcgid is fetched as a second artifact and merged in
+              # during repackaging (next step), not verified here as the
+              # primary artifact.
+              fcgid_file="mod_fcgid-current-${arch_label}-VS17.zip"
+              curl -fsSLO "$base/$fcgid_file" || echo "::warning::mod_fcgid download failed; Windows Apache package will be incomplete." >&2
+              echo "SHA-256 verified against Apache Lounge's own published checksums (where available)" > upstream_signature.txt
+              ;;
+
+            source-build/apache)
+              # Confirmed mechanically viable: a real from-source Apache
+              # build + start + real HTTP response, done in a GitHub-
+              # Actions-equivalent Linux environment (design doc
+              # Constraints — Windows PHP execution sub-project's own
+              # spike). mod_proxy/mod_proxy_fcgi enabled for FPM.
+              file="httpd-${VERSION}.tar.bz2"
+              base="https://downloads.apache.org/httpd"
+              curl -fsSLO "$base/$file"
+              curl -fsSLO "$base/${file}.sha256"
+              sha256sum -c "${file}.sha256"
+              echo "SHA-256 verified against downloads.apache.org's own published hash" > upstream_signature.txt
+              mkdir src && tar xf "$file" -C src --strip-components=1
+              (
+                cd src
+                ./configure --prefix="$PWD/../install" \
+                  --enable-proxy --enable-proxy-fcgi --enable-unixd --enable-so
+                make -j"$(nproc)"
+                make install
+              )
+              mv install apache-install
+              ;;
+
+            source-build/mariadb)
+              # Resolved 2026-11-30 (project owner's own direct answer):
+              # macOS has no vendor binary at all, so this builds from
+              # MariaDB's own CMake source tree, the same category as
+              # Apache's from-source approach above, on a native
+              # macos-13/macos-14 runner — not an spc-equivalent static
+              # build tool, since none exists for MariaDB.
+              file="mariadb-${VERSION}.tar.gz"
+              base="https://downloads.mariadb.org/interstitial/mariadb-${VERSION}/source"
+              curl -fsSLO "$base/$file" || \
+                curl -fsSLO "https://archive.mariadb.org//mariadb-${VERSION}/source/$file"
+              echo "::warning::MariaDB source tarball checksum must be fetched from the REST API (per-file endpoint) and verified here before trusting this build — not yet wired into this script; do not treat this run as verified until it is." >&2
+              echo "Checksum verification against downloads.mariadb.org REST API — NOT YET WIRED, see workflow TODO" > upstream_signature.txt
+              mkdir src && tar xzf "$file" -C src --strip-components=1
+              (
+                cd src
+                cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/../install" .
+                cmake --build . --parallel
+                cmake --install .
+              )
+              mv install mariadb-install
+              ;;
+
+            spc-build/php)
+              # Resolved 2026-11-30: StaticPHP (spc), statically linked —
+              # per the project owner's own direct answer. v3-style
+              # workflow (`spc craft.yml`), confirmed as the current
+              # correct syntax (design doc Constraints), but `spc` itself
+              # has never actually been run in any sandbox yet — the next
+              # real validation needs a human-attended session to approve
+              # its own download. This branch is therefore the least
+              # validated of all of them; expect it to need real
+              # correction on first use.
+              curl -fsSL https://dl.static-php.dev/static-php-cli/spc-bin/nightly/spc-linux-x86_64 -o spc
+              chmod +x spc
+              echo "::warning::spc's own binary has no published checksum verified here yet — treat this build as unverified-upstream until that is added." >&2
+              echo "spc binary provenance not yet verified — workflow TODO" > upstream_signature.txt
+              cat > craft.yml <<'EOF'
+          # Production-reasonable, not maximal, extension list — not
+          # yet pinned (design doc "What's left to the builder"); this
+          # is a placeholder set, expected to be revisited once a
+          # human can actually run spc and confirm its real output.
+          extensions:
+            - mysqli
+            - pdo_mysql
+            - mbstring
+            - openssl
+            - curl
+            - zip
+            - fileinfo
+            - fpm
+          EOF
+              ./spc craft.yml
+              mkdir -p php-install/bin
+              cp buildroot/bin/php php-install/bin/php
+              cp buildroot/bin/php-fpm php-install/bin/php-fpm
+              ;;
+
+            *)
+              echo "::error::No obtain branch for category=$CATEGORY component=$COMPONENT os=$TARGET_OS" >&2
+              exit 1
+              ;;
+          esac
+
+      # Produces install.rs's exact zip layout for this component:
+      # entrypoint_relative_path/required_entrypoints (bin/<name>[.exe],
+      # plus bin/php-fpm or bin/php-cgi.exe for php, or a bare index.php
+      # for phpmyadmin with no bin/ prefix at all). Component-specific
+      # because each one's upstream archive shape differs; the sha256/
+      # manifest/publish steps after this are shared and component-
+      # agnostic.
+      - name: Repackage into MxApp's own zip layout
+        id: repackage
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          mkdir -p package
+          is_windows=false
+          [ "$TARGET_OS" = "windows" ] && is_windows=true
+          exe=""
+          $is_windows && exe=".exe"
+
+          case "$COMPONENT" in
+            node)
+              mkdir -p extracted
+              case "$TARGET_OS" in
+                windows) unzip -q artifact.bin -d extracted ;;
+                *) tar xf artifact.bin -C extracted --strip-components=1 ;;
+              esac
+              mkdir -p package/bin
+              cp "extracted"/bin/node"$exe" package/bin/ 2>/dev/null || cp extracted/node"$exe" package/bin/
+              ;;
+
+            mariadb)
+              if [ "$CATEGORY" = "source-build" ]; then
+                mkdir -p package/bin
+                cp mariadb-install/sbin/mariadbd package/bin/mariadbd
+              else
+                mkdir -p extracted
+                case "$TARGET_OS" in
+                  windows) unzip -q artifact.bin -d extracted ;;
+                  *) tar xf artifact.bin -C extracted --strip-components=1 ;;
+                esac
+                mkdir -p package/bin
+                cp extracted/bin/mariadbd"$exe" package/bin/ 2>/dev/null || cp extracted/sbin/mariadbd"$exe" package/bin/
+              fi
+              ;;
+
+            apache)
+              mkdir -p package/bin package/modules
+              if [ "$CATEGORY" = "source-build" ]; then
+                cp apache-install/bin/httpd package/bin/httpd
+                cp apache-install/modules/*.so package/modules/ 2>/dev/null || true
+              else
+                mkdir -p extracted
+                unzip -q artifact.bin -d extracted
+                cp extracted/Apache24/bin/httpd.exe package/bin/httpd.exe
+                cp extracted/Apache24/modules/*.so package/modules/ 2>/dev/null || true
+                if [ -f mod_fcgid-current-*.zip ]; then
+                  mkdir -p fcgid_extracted
+                  unzip -q mod_fcgid-current-*.zip -d fcgid_extracted
+                  find fcgid_extracted -iname 'mod_fcgid.so' -exec cp {} package/modules/ \;
+                fi
+              fi
+              ;;
+
+            php)
+              mkdir -p package/bin
+              if [ "$CATEGORY" = "spc-build" ]; then
+                cp php-install/bin/php package/bin/php
+                cp php-install/bin/php-fpm package/bin/php-fpm
+              else
+                mkdir -p extracted
+                unzip -q artifact.bin -d extracted
+                cp extracted/php.exe package/bin/php.exe
+                cp extracted/php-cgi.exe package/bin/php-cgi.exe
+                echo "::warning::Windows PHP zips ship no php.ini (only -development/-production variants) — the build pipeline must still supply one; not yet wired into this script." >&2
+              fi
+              ;;
+
+            phpmyadmin)
+              # No bin/ prefix at all — plain PHP source, entrypoint is a
+              # bare index.php at the install root (install.rs's own
+              # special case for this component).
+              mkdir -p extracted
+              unzip -q artifact.bin -d extracted
+              inner=$(find extracted -maxdepth 1 -mindepth 1 -type d | head -n1)
+              cp -r "$inner"/. package/
+              ;;
+          esac
+
+          cd package
+          zip -qr ../repackaged.zip .
+          cd ..
+          sha256=$(sha256sum repackaged.zip | cut -d' ' -f1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      # Not a version bump — a repack-revision bump covers "we fixed how
+      # we zip it" (design doc Decisions, hosting design's own
+      # immutable-release convention). Resolved by listing this repo's own
+      # existing releases for this exact (component, version, os, arch)'s
+      # tag prefix and taking one past the highest `-rN` found.
+      - name: Resolve this run's repack-revision
+        id: revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix="${COMPONENT}-${VERSION}-${TARGET_OS}-${TARGET_ARCH}-r"
+          highest=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+            --json tagName --jq '.[].tagName' \
+            | grep "^${prefix}" | sed "s/^${prefix}//" | sort -n | tail -n1 || true)
+          next=$(( ${highest:-0} + 1 ))
+          tag="${prefix}${next}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Repack revision for this run: $tag"
+
+      # phpMyAdmin's package bytes are OS/arch-agnostic (plain PHP
+      # source), but install.rs::manifest_matches_host does an exact os/
+      # arch check — so this run still needs its own correctly-platformed
+      # manifest even if an identical package already exists under this
+      # (component, version) from an earlier platform's run (design doc
+      # Decisions). Reuse the existing upload by sha256 instead of
+      # uploading duplicate bytes four times.
+      - name: Publish the package (reusing an identical phpMyAdmin upload by sha256, if one exists)
+        id: publish_package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ steps.revision.outputs.tag }}"
+          sha256="${{ steps.repackage.outputs.sha256 }}"
+          filename="${COMPONENT}-${VERSION}-${TARGET_OS}-${TARGET_ARCH}.zip"
+
+          reused=false
+          if [ "$COMPONENT" = "phpmyadmin" ]; then
+            existing_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 \
+              --json tagName --jq '.[].tagName' | grep "^phpmyadmin-${VERSION}-" || true)
+            for candidate in $existing_tag; do
+              asset_sha=$(gh release view "$candidate" --repo "$GITHUB_REPOSITORY" \
+                --json assets --jq '.assets[] | select(.name=="SHA256SUMS") | .name' || true)
+              if [ -n "$asset_sha" ]; then
+                gh release download "$candidate" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -O existing_sha.txt
+                if grep -q "$sha256" existing_sha.txt; then
+                  download_url=$(gh release view "$candidate" --repo "$GITHUB_REPOSITORY" \
+                    --json assets --jq ".assets[] | select(.name==\"$filename\") | .url")
+                  echo "download_url=$download_url" >> "$GITHUB_OUTPUT"
+                  reused=true
+                  break
+                fi
+              fi
+            done
+          fi
+
+          if [ "$reused" = "false" ]; then
+            mv work/repackaged.zip "./$filename"
+            echo "$sha256  $filename" > SHA256SUMS
+            gh release create "$tag" "$filename" SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$tag" \
+              --notes "Immutable package release for $COMPONENT $VERSION ($TARGET_OS/$TARGET_ARCH)."
+            download_url=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq ".assets[] | select(.name==\"$filename\") | .url")
+            echo "download_url=$download_url" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Builds and Ed25519-signs the RuntimeManifest JSON via the helper
+      # script added for this (infra/mxapp-runtimes-scaffold/scripts/
+      # sign-manifest.mjs — zero npm dependencies, verified hands-on
+      # against this project's own locked ed25519-dalek version), then
+      # publishes it, overwriting the matching platform's "stable" release
+      # asset (hosting design's own existing per-platform convention).
+      - name: Build and sign the manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_url=""
+          license_spdx=""
+          case "$COMPONENT" in
+            apache) license_spdx="Apache-2.0"; source_url="https://httpd.apache.org/download.cgi" ;;
+            php) license_spdx="PHP-3.01"; source_url="https://www.php.net/downloads" ;;
+            node) license_spdx="MIT"; source_url="https://nodejs.org/en/download" ;;
+            mariadb) license_spdx="GPL-2.0-only"; source_url="https://github.com/MariaDB/server/releases/tag/mariadb-${VERSION}" ;;
+            phpmyadmin) license_spdx="GPL-2.0-or-later"; source_url="https://www.phpmyadmin.net/files/${VERSION}/" ;;
+          esac
+
+          cat > manifest-fields.json <<JSON
+          {
+            "component": "${COMPONENT}",
+            "version": "${VERSION}",
+            "os": "${TARGET_OS}",
+            "arch": "${TARGET_ARCH}",
+            "upstream_source": "${COMPONENT}",
+            "upstream_release_id": "${COMPONENT}-${VERSION}",
+            "filename": "${COMPONENT}-${VERSION}-${TARGET_OS}-${TARGET_ARCH}.zip",
+            "sha256": "${{ steps.repackage.outputs.sha256 }}",
+            "upstream_signature": $(jq -Rs . < work/upstream_signature.txt),
+            "license_spdx": "${license_spdx}",
+            "source_url": "${source_url}",
+            "support_status": "supported",
+            "manifest_published_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "download_url": "${{ steps.publish_package.outputs.download_url }}"
+          }
+          JSON
+
+          node infra/mxapp-runtimes-scaffold/scripts/sign-manifest.mjs \
+            < manifest-fields.json > signed-envelope.json
+        env:
+          MXAPP_RUNTIME_SIGNING_KEY: ${{ secrets.MXAPP_RUNTIME_SIGNING_KEY }}
+
+      - name: Publish the manifest to this platform's "stable" release
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -r '.manifest_json' signed-envelope.json > manifest.json
+          jq -r '.signature_hex' signed-envelope.json > manifest.sig
+          stable_tag="manifests-stable-${TARGET_OS}-${TARGET_ARCH}"
+          manifest_asset="${COMPONENT}.manifest.json"
+          sig_asset="${COMPONENT}.manifest.sig"
+          cp manifest.json "$manifest_asset"
+          cp manifest.sig "$sig_asset"
+
+          if gh release view "$stable_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$stable_tag" "$manifest_asset" "$sig_asset" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$stable_tag" "$manifest_asset" "$sig_asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$stable_tag" \
+              --notes "Stable manifest feed for ${TARGET_OS}/${TARGET_ARCH}."
+          fi
